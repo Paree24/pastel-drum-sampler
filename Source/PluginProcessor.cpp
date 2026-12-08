@@ -101,7 +101,10 @@ void SamplerProcessor::cacheParamPointers() {
 
 void SamplerProcessor::prepareToPlay (double sr, int block) {
     sampleRate = sr;
-    tailLenSamples = (int) (sr * 4.0);
+    // an FX chain stops after 2.5 s of output below -90 dBFS (longer than the
+    // longest delay gap) and its state is cleared then: a fixed 4 s used to
+    // freeze long reverbs mid-ring and replay them on the next hit
+    tailLenSamples = (int) (sr * 2.5);
     spec.sampleRate = sr; spec.maximumBlockSize = (juce::uint32) juce::jmax (1, block); spec.numChannels = 2;
     for (auto& v : voices) { v.prepare ((float) sr); v.active = false; v.data = nullptr; }
     for (auto& pe : pads) {
@@ -326,13 +329,17 @@ void SamplerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             auto& pe = pads[p];
             if (sounding[p]) pe.tail = hasFx[p] ? tailLenSamples : 256;
             if (pe.tail <= 0) continue;
-            if (! sounding[p]) --pe.tail;
             anySound = true;
-            if (silent[p]) continue;
             float l = pl[p], r = pr[p];
             pe.dsp.process (l, r, pe.eff[PP_Drive] * 0.01f, pe.eff[PP_Comp] * 0.01f, pe.eff[PP_Tone] * 0.01f, pe.eff[PP_Punch] * 0.01f,
                             juce::jmax (0.f, pe.eff[PP_Length]) * 0.01f);
-            if (hasFx[p]) FxProcessor::processChainStereo (pe.fx, pe.fxDsp, l, r, sr);
+            if (hasFx[p]) {
+                FxProcessor::processChainStereo (pe.fx, pe.fxDsp, l, r, sr);
+                if (std::abs (l) + std::abs (r) > kTailFloor) pe.tail = tailLenSamples;
+            }
+            if (! sounding[p] && --pe.tail <= 0 && hasFx[p])
+                for (auto& d : pe.fxDsp) d.reset();
+            if (silent[p]) continue;
             pe.scope.push ((l + r) * 0.5f);
             l *= gainL[p]; r *= gainR[p];
             if (! std::isfinite (l) || ! std::isfinite (r)) { l = r = 0.f; }
@@ -365,12 +372,15 @@ void SamplerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             FxProcessor::sendDelayStereo (sendDlyDsp, dlyIn, dlySec, dlyFb.load(), sr, dL, dR);
             FxProcessor::sendReverbStereo (sendRevDsp, revIn, revDecay.load(), revDamp.load(), rL, rR);
             mainL += rL + dL; mainR += rR + dR;
-            if (! anySound) --sendTail;
+            if (std::abs (rL) + std::abs (rR) + std::abs (dL) + std::abs (dR) > kTailFloor) sendTail = tailLenSamples;
+            else if (! anySound && --sendTail <= 0) { sendRevDsp.reset(); sendDlyDsp.reset(); }
         }
         if (anySound) globalTail = tailLenSamples;
         if ((anySound || globalTail > 0) && globalFx.enabled.load()) {
             FxProcessor::processChainStereo (globalFx, globalDsp, mainL, mainR, sr);
-            if (! anySound) --globalTail;
+            if (std::abs (mainL) + std::abs (mainR) > kTailFloor) globalTail = tailLenSamples;
+            else if (! anySound && --globalTail <= 0)
+                for (auto& d : globalDsp) d.reset();
         }
         float gL = mainL * mg, gR = mainR * mg;
         if (previewVoice != nullptr) {   // browser preview (linear interpolation is plenty here)

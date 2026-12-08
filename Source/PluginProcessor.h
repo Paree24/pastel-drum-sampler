@@ -170,6 +170,7 @@ private:
     std::vector<float> auxDelay;                      // aux buses delayed by the same lookahead (stay in sync with Main)
     int auxDelayLen = 1, auxDelayPos = 0;
     int globalTail = 0, sendTail = 0, tailLenSamples = 44100 * 4;
+    static constexpr float kTailFloor = 3.2e-5f; // -90 dBFS: below this a ringing chain counts as silent
     juce::uint32 voiceStamp = 0;
     juce::Random liveRng { (juce::uint32) juce::Time::currentTimeMillis() };
     juce::Random audioRng { 0x5eed };

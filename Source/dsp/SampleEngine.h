@@ -97,11 +97,15 @@ struct SampleData : juce::ReferenceCountedObject {
     float peak = 0.f;
     static constexpr int OverviewSize = 1024;
     std::vector<float> ovMin, ovMax; // mono overview for waveform drawing
+    // band-limited copies at 1/2 and 1/4 rate (zero-phase, time-aligned with buf):
+    // a pad pitched up reads from these so its highs don't alias (built in analyse())
+    static constexpr int NumMips = 2;
+    juce::AudioBuffer<float> mip[NumMips];
 
     int length() const { return buf.getNumSamples(); }
     int channels() const { return buf.getNumChannels(); }
     double seconds() const { return sampleRate > 0 ? length() / sampleRate : 0.0; }
-    void analyse();                  // peak + overview
+    void analyse();                  // peak + overview + mips
 };
 
 struct Layer {
@@ -166,7 +170,7 @@ struct SampleVoice {
 
 private:
     float hostSr = 44100.f;
-    double pos = 0.0, len = 0.0, regionStart = 0.0, baseInc = 1.0;
+    double pos = 0.0, len = 0.0, regionStart = 0.0, baseInc = 1.0, lastInc = 1.0;
     bool reverse = false;
     float gL = 1.f, gR = 1.f;
     enum Stage { Attack, Hold, Decay, Release, Done } stage = Done;
@@ -180,7 +184,7 @@ private:
     int filterTick = 0; float curCut = 20000.f;
     double lenFadeStart = 0.0, lenFadeEnd = 0.0;   // LENGTH fade (source samples into the region)
     ResFilter fL, fR;
-    float readAt (int ch, double idx) const;
+    float readAt (int ch, double idx, int level = 0) const; // level k: the 1/2^k-rate mip
     void finish() { active = false; stage = Done; data = nullptr; }
 };
 

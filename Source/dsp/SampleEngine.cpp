@@ -115,6 +115,39 @@ void SampleData::analyse() {
         }
         ovMin[(size_t) b] = lo; ovMax[(size_t) b] = hi;
     }
+    // mips: 2:1 decimation by a symmetric (zero-phase) 31-tap Blackman sinc at
+    // the new Nyquist, so mip[k][j] sits exactly at buf position j * 2^(k+1)
+    constexpr int M = 15;
+    float h[2 * M + 1];
+    {
+        double sum = 0.0;
+        for (int k = -M; k <= M; ++k) {
+            const double x = 0.5 * k * juce::MathConstants<double>::pi; // cutoff 0.25 cycles/sample
+            const double sinc = k == 0 ? 1.0 : std::sin (x) / x;
+            const double w = 0.42 + 0.5 * std::cos (juce::MathConstants<double>::pi * k / (M + 1))
+                           + 0.08 * std::cos (2.0 * juce::MathConstants<double>::pi * k / (M + 1));
+            h[k + M] = (float) (sinc * w); sum += h[k + M];
+        }
+        for (auto& c : h) c = (float) (c / sum);
+    }
+    const juce::AudioBuffer<float>* src = &buf;
+    for (int lv = 0; lv < NumMips; ++lv) {
+        const int sn = src->getNumSamples(), dn = (sn + 1) / 2;
+        mip[lv].setSize (nch, juce::jmax (1, dn));
+        for (int c = 0; c < nch; ++c) {
+            const float* s = src->getReadPointer (c);
+            float* d = mip[lv].getWritePointer (c);
+            for (int j = 0; j < dn; ++j) {
+                float acc = 0.f;
+                for (int k = -M; k <= M; ++k) {
+                    const int i = 2 * j + k;
+                    if (i >= 0 && i < sn) acc += h[k + M] * s[i];
+                }
+                d[j] = acc;
+            }
+        }
+        src = &mip[lv];
+    }
 }
 
 // ---------------- voice ----------------
@@ -136,6 +169,7 @@ void SampleVoice::start (const VoiceStart& s, juce::uint32 stamp) {
     reverse = s.reverse;
     pos = juce::jlimit (0.0, juce::jmax (0.0, len - 16.0), s.startOffsetSec * data->sampleRate);
     baseInc = data->sampleRate / (double) hostSr * std::exp2 ((double) s.semis / 12.0);
+    lastInc = baseInc;
     gL = s.gainL; gR = s.gainR;
     // region edges that cut into the waveform get a ~0.7 ms fade-in (no click);
     // an untouched forward start keeps the transient intact
@@ -177,8 +211,10 @@ void SampleVoice::choke (float ms) {
     chokeStep = juce::jmax (chokeStep, step);
 }
 
-float SampleVoice::readAt (int ch, double idx) const {
-    const auto& b = data->buf;
+float SampleVoice::readAt (int ch, double idx, int level) const {
+    if (level > 0 && data->mip[level - 1].getNumSamples() > 1) idx /= (double) (1 << level);
+    else level = 0;
+    const auto& b = level > 0 ? data->mip[level - 1] : data->buf;
     const int n = b.getNumSamples();
     const int c = juce::jmin (ch, b.getNumChannels() - 1);
     const float* d = b.getReadPointer (c);
@@ -210,8 +246,24 @@ void SampleVoice::render (float& outL, float& outR) {
 
     // ---- read ----
     double src = reverse ? regionStart + len - 1.0 - pos : regionStart + pos;
-    float a = readAt (0, src);
-    float b = data->channels() > 1 ? readAt (1, src) : a;
+    // pitched up (step > 1.25 source samples): read band-limited mips, cross-
+    // fading between neighbouring levels as the step moves (pitch envelope)
+    int lvA = 0, lvB = 0; float wB = 0.f;
+    if (lastInc > 1.25) {
+        const float x = (float) std::log2 (lastInc) - 0.32f; // 0 at a step of 1.25
+        const int i = (int) x;
+        const float f = x - (float) i;
+        lvA = juce::jmin (SampleData::NumMips, i);
+        lvB = juce::jmin (SampleData::NumMips, i + 1);
+        wB = f < 0.36f ? f / 0.36f : 1.f;
+    }
+    auto readMix = [&] (int ch) {
+        if (wB <= 0.f || lvA == lvB) return readAt (ch, src, wB >= 1.f ? lvB : lvA);
+        if (wB >= 1.f) return readAt (ch, src, lvB);
+        return readAt (ch, src, lvA) * (1.f - wB) + readAt (ch, src, lvB) * wB;
+    };
+    float a = readMix (0);
+    float b = data->channels() > 1 ? readMix (1) : a;
 
     float edge = 1.f;
     if (fadeIn > 0.f && pos < fadeIn) edge = (float) (pos / fadeIn);
@@ -240,6 +292,7 @@ void SampleVoice::render (float& outL, float& outR) {
     double inc = baseInc;
     if (pitchOn) inc *= std::exp2 ((double) penv.next() / 12.0);
     pos += inc;
+    lastInc = inc;
 }
 
 // ---------------- pad strip ----------------
